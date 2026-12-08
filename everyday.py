@@ -1,0 +1,70 @@
+"""Личный журнал расходов в рублях. Примеры запуска — в README."""
+
+import argparse
+import re
+import sqlite3
+from contextlib import closing
+from datetime import date
+from pathlib import Path
+
+
+def parse_amount(value):
+    match = re.fullmatch(r"([0-9]{1,12})(?:[.,]([0-9]{1,2}))?", value)
+    if match is None:
+        raise argparse.ArgumentTypeError("Укажи сумму в рублях, например 125,50.")
+    rubles, fraction = match.groups()
+    kopecks = int(rubles) * 100 + int((fraction or "").ljust(2, "0"))
+    if kopecks == 0:
+        raise argparse.ArgumentTypeError("Сумма должна быть больше нуля.")
+    return kopecks
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Личный журнал расходов в рублях")
+    parser.add_argument("--db", type=Path, help="путь к файлу SQLite")
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="записать покупку")
+    add.add_argument("amount", type=parse_amount, help="сумма в рублях")
+    add.add_argument("note", help="название покупки")
+    commands.add_parser("list", help="показать покупки, начиная с последней")
+    args = parser.parse_args()
+    if args.command == "add" and not args.note.strip():
+        parser.error("Введи название покупки.")
+
+    path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id INTEGER PRIMARY KEY,
+                    spent_on TEXT NOT NULL,
+                    kopecks INTEGER NOT NULL CHECK (kopecks > 0),
+                    note TEXT NOT NULL
+                )
+            """)
+            if args.command == "add":
+                row = db.execute(
+                    "INSERT INTO expenses (spent_on, kopecks, note) VALUES (?, ?, ?)",
+                    (date.today().isoformat(), args.amount, args.note.strip()),
+                )
+                message = f"Покупка №{row.lastrowid} сохранена."
+            else:
+                rows = db.execute(
+                    "SELECT id, spent_on, kopecks, note FROM expenses ORDER BY spent_on DESC, id DESC"
+                )
+                found = False
+                for entry_id, day, kopecks, note in rows:
+                    found = True
+                    rubles, fraction = divmod(kopecks, 100)
+                    print(f"{entry_id}  {day}  {rubles},{fraction:02d} ₽  {note}")
+                if not found:
+                    print("Расходов пока нет.")
+                return
+        print(message)
+    except (OSError, sqlite3.Error) as exc:
+        parser.exit(1, f"Не удалось открыть журнал или сохранить данные: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
