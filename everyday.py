@@ -19,6 +19,17 @@ def parse_amount(value):
     return kopecks
 
 
+def parse_category(value):
+    category = value.strip()
+    if not category:
+        raise argparse.ArgumentTypeError("Введи название категории.")
+    return category
+
+
+def has_category_column(db):
+    return any(row[1] == "category" for row in db.execute("PRAGMA table_info(expenses)"))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Личный журнал расходов в рублях")
     parser.add_argument("--db", type=Path, help="путь к файлу SQLite")
@@ -26,6 +37,7 @@ def main():
     add = commands.add_parser("add", help="записать покупку")
     add.add_argument("amount", type=parse_amount, help="сумма в рублях")
     add.add_argument("note", help="название покупки")
+    add.add_argument("--category", type=parse_category, help="категория покупки")
     commands.add_parser("list", help="показать покупки, начиная с последней")
     args = parser.parse_args()
     if args.command == "add" and not args.note.strip():
@@ -40,24 +52,32 @@ def main():
                     id INTEGER PRIMARY KEY,
                     spent_on TEXT NOT NULL,
                     kopecks INTEGER NOT NULL CHECK (kopecks > 0),
-                    note TEXT NOT NULL
+                    note TEXT NOT NULL,
+                    category TEXT
                 )
             """)
+            if not has_category_column(db):
+                db.execute("BEGIN IMMEDIATE")
+                # Другой процесс мог обновить журнал, пока мы ждали блокировку.
+                if not has_category_column(db):
+                    db.execute("ALTER TABLE expenses ADD COLUMN category TEXT")
             if args.command == "add":
                 row = db.execute(
-                    "INSERT INTO expenses (spent_on, kopecks, note) VALUES (?, ?, ?)",
-                    (date.today().isoformat(), args.amount, args.note.strip()),
+                    "INSERT INTO expenses (spent_on, kopecks, note, category) VALUES (?, ?, ?, ?)",
+                    (date.today().isoformat(), args.amount, args.note.strip(), args.category),
                 )
                 message = f"Покупка №{row.lastrowid} сохранена."
             else:
                 rows = db.execute(
-                    "SELECT id, spent_on, kopecks, note FROM expenses ORDER BY spent_on DESC, id DESC"
+                    "SELECT id, spent_on, kopecks, note, category FROM expenses "
+                    "ORDER BY spent_on DESC, id DESC"
                 )
                 found = False
-                for entry_id, day, kopecks, note in rows:
+                for entry_id, day, kopecks, note, category in rows:
                     found = True
                     rubles, fraction = divmod(kopecks, 100)
-                    print(f"{entry_id}  {day}  {rubles},{fraction:02d} ₽  {note}")
+                    label = category or "Без категории"
+                    print(f"{entry_id}  {day}  {rubles},{fraction:02d} ₽  {note}  [{label}]")
                 if not found:
                     print("Расходов пока нет.")
                 return
