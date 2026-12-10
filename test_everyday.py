@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 
@@ -48,3 +49,26 @@ class CategoryTests(unittest.TestCase):
                 db.execute("SELECT id, kopecks, category FROM expenses ORDER BY id").fetchall(),
                 [(7, 1234, None), (8, 200, "Еда")],
             )
+
+
+    def test_explicit_date_is_saved_and_sorted_by_purchase_date(self):
+        self.cli("add", "42", "Билет", "--date", "2024-02-29", "--category", "Транспорт")
+        self.cli("add", "10", "Чай", "--date", "2024-01-15")
+        self.assertEqual(
+            [line.split()[1] for line in self.cli("list").stdout.splitlines()],
+            ["2024-02-29", "2024-01-15"],
+        )
+
+    def test_omitted_date_uses_today(self):
+        self.cli("add", "42", "Билет")
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT spent_on FROM expenses").fetchall(),
+                             [(date.today().isoformat(),)])
+
+    def test_invalid_date_does_not_add_a_purchase(self):
+        for day in ("2026-02-29", "20261210", "2026-1-01"):
+            with self.subTest(day=day):
+                result = self.cli("add", "42", "Билет", "--date", day, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("ГГГГ-ММ-ДД", result.stderr)
+        self.assertEqual(self.cli("list").stdout.strip(), "Расходов пока нет.")

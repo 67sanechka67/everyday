@@ -26,6 +26,16 @@ def parse_category(value):
     return category
 
 
+def parse_spent_on(value):
+    error = "Укажи существующую дату в формате ГГГГ-ММ-ДД, например 2026-12-10."
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise argparse.ArgumentTypeError(error)
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(error) from None
+
+
 def has_category_column(db):
     return any(row[1] == "category" for row in db.execute("PRAGMA table_info(expenses)"))
 
@@ -38,6 +48,7 @@ def main():
     add.add_argument("amount", type=parse_amount, help="сумма в рублях")
     add.add_argument("note", help="название покупки")
     add.add_argument("--category", type=parse_category, help="категория покупки")
+    add.add_argument("--date", type=parse_spent_on, help="дата покупки (ГГГГ-ММ-ДД)")
     commands.add_parser("list", help="показать покупки, начиная с последней")
     args = parser.parse_args()
     if args.command == "add" and not args.note.strip():
@@ -64,7 +75,7 @@ def main():
             if args.command == "add":
                 row = db.execute(
                     "INSERT INTO expenses (spent_on, kopecks, note, category) VALUES (?, ?, ?, ?)",
-                    (date.today().isoformat(), args.amount, args.note.strip(), args.category),
+                    ((args.date or date.today()).isoformat(), args.amount, args.note.strip(), args.category),
                 )
                 message = f"Покупка №{row.lastrowid} сохранена."
             else:
