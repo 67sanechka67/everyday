@@ -22,6 +22,15 @@ class CategoryTests(unittest.TestCase):
             check=check, capture_output=True, text=True,
         )
 
+    def test_total_is_zero_for_an_empty_ledger(self):
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
+
+    def test_total_includes_all_dates_and_categories_to_the_kopeck(self):
+        self.cli("add", "149,90", "Кофе", "--date", "2024-02-29", "--category", "Еда")
+        self.cli("add", "42", "Билет", "--date", "2025-01-01", "--category", "Транспорт")
+        self.cli("add", "0.11", "Пакет")
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 192,01 ₽")
+
     def test_category_is_optional_and_survives_reopen(self):
         self.cli("add", "42", "Билет", "--category", "  Транспорт  ")
         self.cli("add", "10,50", "Чай")
@@ -42,6 +51,7 @@ class CategoryTests(unittest.TestCase):
                 kopecks INTEGER NOT NULL CHECK (kopecks > 0), note TEXT NOT NULL
             )""")
             db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 12,34 ₽")
         self.assertEqual(self.cli("list").stdout.strip(), "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]")
         self.cli("add", "2", "Чай", "--category", "Еда")
         with sqlite3.connect(self.db) as db:

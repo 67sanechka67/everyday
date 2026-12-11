@@ -19,6 +19,11 @@ def parse_amount(value):
     return kopecks
 
 
+def format_amount(kopecks):
+    rubles, fraction = divmod(kopecks, 100)
+    return f"{rubles},{fraction:02d} ₽"
+
+
 def parse_category(value):
     category = value.strip()
     if not category:
@@ -50,6 +55,7 @@ def main():
     add.add_argument("--category", type=parse_category, help="категория покупки")
     add.add_argument("--date", type=parse_spent_on, help="дата покупки (ГГГГ-ММ-ДД)")
     commands.add_parser("list", help="показать покупки, начиная с последней")
+    commands.add_parser("total", help="показать общую сумму расходов")
     args = parser.parse_args()
     if args.command == "add" and not args.note.strip():
         parser.error("Введи название покупки.")
@@ -67,6 +73,11 @@ def main():
                     category TEXT
                 )
             """)
+            if args.command == "total":
+                amounts = db.execute("SELECT kopecks FROM expenses")
+                total = sum(kopecks for (kopecks,) in amounts)
+                print(f"Всего {format_amount(total)}")
+                return
             if not has_category_column(db):
                 db.execute("BEGIN IMMEDIATE")
                 # Другой процесс мог обновить журнал, пока мы ждали блокировку.
@@ -86,9 +97,8 @@ def main():
                 found = False
                 for entry_id, day, kopecks, note, category in rows:
                     found = True
-                    rubles, fraction = divmod(kopecks, 100)
                     label = category or "Без категории"
-                    print(f"{entry_id}  {day}  {rubles},{fraction:02d} ₽  {note}  [{label}]")
+                    print(f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{label}]")
                 if not found:
                     print("Расходов пока нет.")
                 return
