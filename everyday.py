@@ -45,6 +45,21 @@ def has_category_column(db):
     return any(row[1] == "category" for row in db.execute("PRAGMA table_info(expenses)"))
 
 
+def list_expenses(db, start, end):
+    query = "SELECT id, spent_on, kopecks, note, category FROM expenses"
+    conditions = []
+    parameters = []
+    if start is not None:
+        conditions.append("spent_on >= ?")
+        parameters.append(start.isoformat())
+    if end is not None:
+        conditions.append("spent_on <= ?")
+        parameters.append(end.isoformat())
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    return db.execute(query + " ORDER BY spent_on DESC, id DESC", parameters)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Личный журнал расходов в рублях")
     parser.add_argument("--db", type=Path, help="путь к файлу SQLite")
@@ -54,11 +69,17 @@ def main():
     add.add_argument("note", help="название покупки")
     add.add_argument("--category", type=parse_category, help="категория покупки")
     add.add_argument("--date", type=parse_spent_on, help="дата покупки (ГГГГ-ММ-ДД)")
-    commands.add_parser("list", help="показать покупки, начиная с последней")
+    listing = commands.add_parser("list", help="показать покупки, начиная с последней")
+    listing.add_argument("--from", dest="start", type=parse_spent_on, metavar="ГГГГ-ММ-ДД",
+                         help="начальная дата включительно")
+    listing.add_argument("--to", dest="end", type=parse_spent_on, metavar="ГГГГ-ММ-ДД",
+                         help="конечная дата включительно")
     commands.add_parser("total", help="показать общую сумму расходов")
     args = parser.parse_args()
     if args.command == "add" and not args.note.strip():
         parser.error("Введи название покупки.")
+    if args.command == "list" and args.start and args.end and args.start > args.end:
+        listing.error("Начальная дата должна быть не позже конечной.")
 
     path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
     try:
@@ -90,17 +111,14 @@ def main():
                 )
                 message = f"Покупка №{row.lastrowid} сохранена."
             else:
-                rows = db.execute(
-                    "SELECT id, spent_on, kopecks, note, category FROM expenses "
-                    "ORDER BY spent_on DESC, id DESC"
-                )
+                rows = list_expenses(db, args.start, args.end)
                 found = False
                 for entry_id, day, kopecks, note, category in rows:
                     found = True
                     label = category or "Без категории"
                     print(f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{label}]")
                 if not found:
-                    print("Расходов пока нет.")
+                    print("За этот период расходов нет." if args.start or args.end else "Расходов пока нет.")
                 return
         print(message)
     except (OSError, sqlite3.Error) as exc:

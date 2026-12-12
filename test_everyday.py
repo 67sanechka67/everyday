@@ -22,6 +22,34 @@ class CategoryTests(unittest.TestCase):
             check=check, capture_output=True, text=True,
         )
 
+    def test_list_filters_by_inclusive_dates_and_preserves_order(self):
+        for note, day in (("До", "2024-02-28"), ("Первая", "2024-02-29"),
+                          ("Вторая", "2024-02-29"), ("Март", "2024-03-01"),
+                          ("После", "2024-03-02")):
+            self.cli("add", "1", note, "--date", day)
+
+        cases = [
+            (("--from", "2024-02-29", "--to", "2024-03-01"), [4, 3, 2]),
+            (("--from", "2024-02-29", "--to", "2024-02-29"), [3, 2]),
+            (("--from", "2024-03-01"), [5, 4]),
+            (("--to", "2024-02-29"), [3, 2, 1]),
+            ((), [5, 4, 3, 2, 1]),
+        ]
+        for options, expected_ids in cases:
+            with self.subTest(options=options):
+                rows = self.cli("list", *options).stdout.splitlines()
+                self.assertEqual([int(row.split()[0]) for row in rows], expected_ids)
+        self.assertEqual(self.cli("list", "--to", "2023-01-01").stdout.strip(),
+                         "За этот период расходов нет.")
+
+    def test_invalid_list_dates_are_rejected_before_opening_the_ledger(self):
+        for options in (("--from", "2025-02-29"), ("--to", "31.12.2026"),
+                        ("--from", "2026-12-07", "--to", "2026-12-01")):
+            with self.subTest(options=options):
+                result = self.cli("list", *options, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(self.db.exists())
+
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
 
@@ -52,7 +80,10 @@ class CategoryTests(unittest.TestCase):
             )""")
             db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 12,34 ₽")
-        self.assertEqual(self.cli("list").stdout.strip(), "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]")
+        old_purchase = "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]"
+        self.assertEqual(self.cli("list", "--from", "2026-12-08", "--to", "2026-12-08").stdout.strip(),
+                         old_purchase)
+        self.assertEqual(self.cli("list").stdout.strip(), old_purchase)
         self.cli("add", "2", "Чай", "--category", "Еда")
         with sqlite3.connect(self.db) as db:
             self.assertEqual(
