@@ -44,6 +44,24 @@ class CategoryTests(unittest.TestCase):
         self.assertIn("Введи название категории", result.stderr)
         self.assertEqual(self.cli("list").stdout.strip(), "Расходов пока нет.")
 
+    def test_list_category_matches_the_whole_name_and_preserves_order(self):
+        category = "Кафе '100%'"
+        self.cli("add", "30", "Кофе", "--category", category, "--date", "2024-05-01")
+        self.cli("add", "10", "Чай", "--category", "Кафе '1000'", "--date", "2024-05-02")
+        self.cli("add", "20", "Булочка", "--category", category, "--date", "2024-05-03")
+        self.cli("add", "5", "Вода", "--category", category.lower(), "--date", "2024-05-01")
+        self.assertEqual(self.cli("list", "--category", f"  {category}  ").stdout.splitlines(), [
+            f"3  2024-05-03  20,00 ₽  Булочка  [{category}]",
+            f"1  2024-05-01  30,00 ₽  Кофе  [{category}]",
+        ])
+        self.assertEqual(len(self.cli("list").stdout.splitlines()), 4)
+
+    def test_list_category_handles_absent_and_blank_names(self):
+        self.cli("add", "1", "Вода")
+        self.assertEqual(self.cli("list", "--category", "Еда").stdout.strip(),
+                         "В категории «Еда» расходов нет.")
+        self.assertEqual(self.cli("list", "--category", "  ", check=False).returncode, 2)
+
     def test_existing_ledger_keeps_rows_and_accepts_categories(self):
         with sqlite3.connect(self.db) as db:
             db.execute("""CREATE TABLE expenses (
@@ -52,8 +70,10 @@ class CategoryTests(unittest.TestCase):
             )""")
             db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 12,34 ₽")
-        self.assertEqual(self.cli("list").stdout.strip(), "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]")
+        old_purchase = "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]"
+        self.assertEqual(self.cli("list", "--category", "Без категории").stdout.strip(), old_purchase)
         self.cli("add", "2", "Чай", "--category", "Еда")
+        self.assertEqual(self.cli("list", "--category", "Без категории").stdout.strip(), old_purchase)
         with sqlite3.connect(self.db) as db:
             self.assertEqual(
                 db.execute("SELECT id, kopecks, category FROM expenses ORDER BY id").fetchall(),

@@ -8,6 +8,9 @@ from datetime import date
 from pathlib import Path
 
 
+UNCATEGORIZED = "Без категории"
+
+
 def parse_amount(value):
     match = re.fullmatch(r"([0-9]{1,12})(?:[.,]([0-9]{1,2}))?", value)
     if match is None:
@@ -54,7 +57,8 @@ def main():
     add.add_argument("note", help="название покупки")
     add.add_argument("--category", type=parse_category, help="категория покупки")
     add.add_argument("--date", type=parse_spent_on, help="дата покупки (ГГГГ-ММ-ДД)")
-    commands.add_parser("list", help="показать покупки, начиная с последней")
+    listing = commands.add_parser("list", help="показать покупки, начиная с последней")
+    listing.add_argument("--category", type=parse_category, help="показать покупки этой категории")
     commands.add_parser("total", help="показать общую сумму расходов")
     args = parser.parse_args()
     if args.command == "add" and not args.note.strip():
@@ -90,17 +94,22 @@ def main():
                 )
                 message = f"Покупка №{row.lastrowid} сохранена."
             else:
-                rows = db.execute(
-                    "SELECT id, spent_on, kopecks, note, category FROM expenses "
-                    "ORDER BY spent_on DESC, id DESC"
-                )
+                query = "SELECT id, spent_on, kopecks, note, category FROM expenses"
+                parameters = ()
+                if args.category is not None:
+                    query += " WHERE COALESCE(NULLIF(category, ''), ?) = ?"
+                    parameters = (UNCATEGORIZED, args.category)
+                rows = db.execute(query + " ORDER BY spent_on DESC, id DESC", parameters)
                 found = False
                 for entry_id, day, kopecks, note, category in rows:
                     found = True
-                    label = category or "Без категории"
+                    label = category or UNCATEGORIZED
                     print(f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{label}]")
                 if not found:
-                    print("Расходов пока нет.")
+                    if args.category is None:
+                        print("Расходов пока нет.")
+                    else:
+                        print(f"В категории «{args.category}» расходов нет.")
                 return
         print(message)
     except (OSError, sqlite3.Error) as exc:
