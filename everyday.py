@@ -59,10 +59,15 @@ def main():
     add.add_argument("--date", type=parse_spent_on, help="дата покупки (ГГГГ-ММ-ДД)")
     listing = commands.add_parser("list", help="показать покупки, начиная с последней")
     listing.add_argument("--category", type=parse_category, help="показать покупки этой категории")
+    listing.add_argument(
+        "--search", type=str.strip, metavar="ТЕКСТ", help="найти текст в описании без учёта регистра",
+    )
     commands.add_parser("total", help="показать общую сумму расходов")
     args = parser.parse_args()
     if args.command == "add" and not args.note.strip():
         parser.error("Введи название покупки.")
+    if args.command == "list" and args.search == "":
+        listing.error("Введи текст для поиска.")
 
     path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
     try:
@@ -100,13 +105,18 @@ def main():
                     query += " WHERE COALESCE(NULLIF(category, ''), ?) = ?"
                     parameters = (UNCATEGORIZED, args.category)
                 rows = db.execute(query + " ORDER BY spent_on DESC, id DESC", parameters)
+                search_text = args.search.casefold() if args.search else None
                 found = False
                 for entry_id, day, kopecks, note, category in rows:
+                    if search_text is not None and search_text not in note.casefold():
+                        continue
                     found = True
                     label = category or UNCATEGORIZED
                     print(f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{label}]")
                 if not found:
-                    if args.category is None:
+                    if search_text is not None:
+                        print("Покупок с таким описанием не найдено.")
+                    elif args.category is None:
                         print("Расходов пока нет.")
                     else:
                         print(f"В категории «{args.category}» расходов нет.")

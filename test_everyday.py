@@ -62,6 +62,28 @@ class CategoryTests(unittest.TestCase):
                          "В категории «Еда» расходов нет.")
         self.assertEqual(self.cli("list", "--category", "  ", check=False).returncode, 2)
 
+    def test_search_matches_part_of_the_note_and_combines_with_category(self):
+        self.cli("add", "10", "Кофе с собой", "--date", "2025-01-02", "--category", "Еда")
+        self.cli("add", "20", "Зёрна КОФЕ", "--date", "2025-01-03", "--category", "Магазин")
+        self.cli("add", "5", "Чай", "--category", "Кофе")
+        matches = self.cli("list", "--search", "  оФе  ").stdout.splitlines()
+        self.assertEqual([line.split()[0] for line in matches], ["2", "1"])
+        selected = self.cli("list", "--search", "КОФЕ", "--category", "Еда")
+        self.assertEqual(selected.stdout.strip(), "1  2025-01-02  10,00 ₽  Кофе с собой  [Еда]")
+
+    def test_search_treats_punctuation_literally_and_rejects_blank_text(self):
+        invalid = self.cli("list", "--search", "   ", check=False)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("Введи текст для поиска", invalid.stderr)
+        self.assertFalse(self.db.exists())
+        self.cli("add", "10", "Скидка 5%_А")
+        self.cli("add", "20", "Скидка 50 А")
+        rows = self.cli("list", "--search", "%_а").stdout.splitlines()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("Скидка 5%_А", rows[0])
+        self.assertEqual(self.cli("list", "--search", "билет").stdout.strip(),
+                         "Покупок с таким описанием не найдено.")
+
     def test_existing_ledger_keeps_rows_and_accepts_categories(self):
         with sqlite3.connect(self.db) as db:
             db.execute("""CREATE TABLE expenses (
@@ -71,6 +93,7 @@ class CategoryTests(unittest.TestCase):
             db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 12,34 ₽")
         old_purchase = "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]"
+        self.assertEqual(self.cli("list", "--search", "ХЛЕБ").stdout.strip(), old_purchase)
         self.assertEqual(self.cli("list", "--category", "Без категории").stdout.strip(), old_purchase)
         self.cli("add", "2", "Чай", "--category", "Еда")
         self.assertEqual(self.cli("list", "--category", "Без категории").stdout.strip(), old_purchase)
