@@ -50,4 +50,13 @@ python3 everyday.py list --category "Транспорт" --search "билет"
 python3 everyday.py add 42 "Билет на автобус" --date 2026-12-09
 ```
 
+Чтобы исправить покупку, найди её номер в первой колонке `list` и передай его команде `edit`. Например, если у кофе номер 1, исправить цену и описание можно одной командой.
+
+```sh
+python3 everyday.py list --search "кофе"
+python3 everyday.py edit 1 --amount 159,90 --note "Кофе с молоком"
+```
+
+Команда меняет только указанные поля. Чтобы исправить дату и категорию, выполни `python3 everyday.py edit 1 --date 2026-12-15 --category "Кафе"`. Чтобы снять категорию, выполни `python3 everyday.py edit 1 --clear-category`.
+
 Данные сохраняются на твоём компьютере в `~/.everyday/expenses.sqlite3`. Чтобы вести отдельный журнал, укажи путь перед командой, например `python3 everyday.py --db поездка.sqlite3 list`.

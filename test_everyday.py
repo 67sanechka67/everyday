@@ -25,6 +25,47 @@ class CategoryTests(unittest.TestCase):
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
 
+    def test_edit_updates_selected_fields_of_one_purchase(self):
+        self.cli("add", "12", "Хлеб", "--date", "2026-12-08", "--category", "Еда")
+        self.cli("add", "42", "Билет", "--date", "2026-12-10", "--category", "Транспорт")
+        result = self.cli("edit", "1", "--amount", "12,34", "--note", "  Хлеб с семечками  ")
+        self.assertEqual(result.stdout.strip(), "Покупка №1 обновлена.")
+        self.assertEqual(self.cli("list").stdout.splitlines(), [
+            "2  2026-12-10  42,00 ₽  Билет  [Транспорт]",
+            "1  2026-12-08  12,34 ₽  Хлеб с семечками  [Еда]",
+        ])
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 54,34 ₽")
+        self.cli("edit", "1", "--date", "2026-12-11", "--category", "Пекарня")
+        self.assertIn("[Пекарня]", self.cli("list").stdout.splitlines()[0])
+        self.cli("edit", "1", "--clear-category")
+        self.assertEqual(self.cli("list", "--category", "Без категории").stdout.strip(),
+                         "1  2026-12-11  12,34 ₽  Хлеб с семечками  [Без категории]")
+
+    def test_edit_errors_preserve_the_purchase(self):
+        self.cli("add", "42", "Билет", "--date", "2026-12-10")
+        for args in [
+            ["1"], ["0", "--note", "Чай"], ["9223372036854775808", "--amount", "1"],
+            ["1", "--note", "  "], ["1", "--date", "2026-02-29", "--amount", "5"],
+            ["1", "--amount", "0"], ["1", "--category", "Еда", "--clear-category"],
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(self.cli("edit", *args, check=False).returncode, 2)
+        missing = self.cli("edit", "99", "--amount", "1", check=False)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("Покупка №99 не найдена", missing.stderr)
+        self.assertEqual(self.cli("list").stdout.strip(),
+                         "1  2026-12-10  42,00 ₽  Билет  [Без категории]")
+
+    def test_edit_opens_a_legacy_ledger_directly(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TABLE expenses (
+                id INTEGER PRIMARY KEY, spent_on TEXT NOT NULL,
+                kopecks INTEGER NOT NULL CHECK (kopecks > 0), note TEXT NOT NULL
+            )""")
+            db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
+        self.cli("edit", "7", "--category", "Еда")
+        self.assertEqual(self.cli("list").stdout.strip(), "7  2026-12-08  12,34 ₽  Хлеб  [Еда]")
+
     def test_total_includes_all_dates_and_categories_to_the_kopeck(self):
         self.cli("add", "149,90", "Кофе", "--date", "2024-02-29", "--category", "Еда")
         self.cli("add", "42", "Билет", "--date", "2025-01-01", "--category", "Транспорт")

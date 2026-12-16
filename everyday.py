@@ -34,6 +34,22 @@ def parse_category(value):
     return category
 
 
+def parse_note(value):
+    note = value.strip()
+    if not note:
+        raise argparse.ArgumentTypeError("Введи название покупки.")
+    return note
+
+
+def parse_purchase_id(value):
+    digits = value.lstrip("0")
+    if re.fullmatch(r"[1-9][0-9]{0,18}", digits):
+        purchase_id = int(digits)
+        if purchase_id <= 2**63 - 1:
+            return purchase_id
+    raise argparse.ArgumentTypeError("Введи положительный номер покупки из списка.")
+
+
 def parse_spent_on(value):
     error = "Укажи существующую дату в формате ГГГГ-ММ-ДД, например 2026-12-10."
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
@@ -54,7 +70,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="записать покупку")
     add.add_argument("amount", type=parse_amount, help="сумма в рублях")
-    add.add_argument("note", help="название покупки")
+    add.add_argument("note", type=parse_note, help="название покупки")
     add.add_argument("--category", type=parse_category, help="категория покупки")
     add.add_argument("--date", type=parse_spent_on, help="дата покупки (ГГГГ-ММ-ДД)")
     listing = commands.add_parser("list", help="показать покупки, начиная с последней")
@@ -63,9 +79,19 @@ def main():
         "--search", type=str.strip, metavar="ТЕКСТ", help="найти текст в описании без учёта регистра",
     )
     commands.add_parser("total", help="показать общую сумму расходов")
+    edit = commands.add_parser("edit", help="исправить покупку по номеру из списка")
+    edit.add_argument("id", type=parse_purchase_id, metavar="НОМЕР", help="номер покупки из списка")
+    edit.add_argument("--amount", type=parse_amount, metavar="СУММА", help="новая сумма в рублях")
+    edit.add_argument("--note", type=parse_note, metavar="ТЕКСТ", help="новое описание покупки")
+    edit.add_argument("--date", type=parse_spent_on, metavar="ДАТА", help="новая дата (ГГГГ-ММ-ДД)")
+    category = edit.add_mutually_exclusive_group()
+    category.add_argument("--category", type=parse_category, metavar="НАЗВАНИЕ", help="новая категория")
+    category.add_argument("--clear-category", action="store_true", help="снять категорию")
     args = parser.parse_args()
-    if args.command == "add" and not args.note.strip():
-        parser.error("Введи название покупки.")
+    if args.command == "edit" and not any(
+        (args.amount, args.note, args.date, args.category, args.clear_category)
+    ):
+        edit.error("Укажи новую сумму, описание, дату или изменение категории.")
     if args.command == "list" and args.search == "":
         listing.error("Введи текст для поиска.")
 
@@ -95,9 +121,22 @@ def main():
             if args.command == "add":
                 row = db.execute(
                     "INSERT INTO expenses (spent_on, kopecks, note, category) VALUES (?, ?, ?, ?)",
-                    ((args.date or date.today()).isoformat(), args.amount, args.note.strip(), args.category),
+                    ((args.date or date.today()).isoformat(), args.amount, args.note, args.category),
                 )
                 message = f"Покупка №{row.lastrowid} сохранена."
+            elif args.command == "edit":
+                row = db.execute("""
+                    UPDATE expenses SET
+                        kopecks = COALESCE(?, kopecks),
+                        note = COALESCE(?, note),
+                        spent_on = COALESCE(?, spent_on),
+                        category = CASE WHEN ? THEN NULL ELSE COALESCE(?, category) END
+                    WHERE id = ?
+                """, (args.amount, args.note, args.date.isoformat() if args.date else None,
+                      args.clear_category, args.category, args.id))
+                if row.rowcount == 0:
+                    edit.exit(1, f"Покупка №{args.id} не найдена. Проверь номер командой list.\n")
+                message = f"Покупка №{args.id} обновлена."
             else:
                 query = "SELECT id, spent_on, kopecks, note, category FROM expenses"
                 parameters = ()
