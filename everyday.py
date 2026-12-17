@@ -64,6 +64,35 @@ def has_category_column(db):
     return any(row[1] == "category" for row in db.execute("PRAGMA table_info(expenses)"))
 
 
+def format_purchase(entry_id, day, kopecks, note, category):
+    return f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{category or UNCATEGORIZED}]"
+
+
+def delete_purchase(db, purchase_id, parser):
+    purchase = db.execute(
+        "SELECT id, spent_on, kopecks, note, category FROM expenses WHERE id = ?", (purchase_id,),
+    ).fetchone()
+    if purchase is None:
+        parser.exit(1, f"Покупка №{purchase_id} не найдена. Проверь номер командой list.\n")
+    print(f"Покупка №{format_purchase(*purchase)}")
+    try:
+        answer = input("Удалить эту покупку? Для подтверждения введи «да»: ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "Удаление отменено."
+    if answer.strip().casefold() != "да":
+        return "Удаление отменено."
+
+    # Пока пользователь отвечал, покупку могли исправить в другом процессе.
+    result = db.execute("""
+        DELETE FROM expenses
+        WHERE id = ? AND spent_on = ? AND kopecks = ? AND note = ? AND category IS ?
+    """, purchase)
+    if result.rowcount == 0:
+        parser.exit(1, "Покупка изменилась или уже удалена. Проверь список ещё раз.\n")
+    return f"Покупка №{purchase_id} удалена."
+
+
 def main():
     parser = argparse.ArgumentParser(description="Личный журнал расходов в рублях")
     parser.add_argument("--db", type=Path, help="путь к файлу SQLite")
@@ -87,6 +116,8 @@ def main():
     category = edit.add_mutually_exclusive_group()
     category.add_argument("--category", type=parse_category, metavar="НАЗВАНИЕ", help="новая категория")
     category.add_argument("--clear-category", action="store_true", help="снять категорию")
+    delete = commands.add_parser("delete", help="удалить покупку после подтверждения")
+    delete.add_argument("id", type=parse_purchase_id, metavar="НОМЕР", help="номер покупки из списка")
     args = parser.parse_args()
     if args.command == "edit" and not any(
         (args.amount, args.note, args.date, args.category, args.clear_category)
@@ -118,6 +149,9 @@ def main():
                 # Другой процесс мог обновить журнал, пока мы ждали блокировку.
                 if not has_category_column(db):
                     db.execute("ALTER TABLE expenses ADD COLUMN category TEXT")
+                if args.command == "delete":
+                    # Освобождаем блокировку старого журнала до запроса подтверждения.
+                    db.commit()
             if args.command == "add":
                 row = db.execute(
                     "INSERT INTO expenses (spent_on, kopecks, note, category) VALUES (?, ?, ?, ?)",
@@ -137,6 +171,8 @@ def main():
                 if row.rowcount == 0:
                     edit.exit(1, f"Покупка №{args.id} не найдена. Проверь номер командой list.\n")
                 message = f"Покупка №{args.id} обновлена."
+            elif args.command == "delete":
+                message = delete_purchase(db, args.id, delete)
             else:
                 query = "SELECT id, spent_on, kopecks, note, category FROM expenses"
                 parameters = ()
@@ -150,8 +186,7 @@ def main():
                     if search_text is not None and search_text not in note.casefold():
                         continue
                     found = True
-                    label = category or UNCATEGORIZED
-                    print(f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{label}]")
+                    print(format_purchase(entry_id, day, kopecks, note, category))
                 if not found:
                     if search_text is not None:
                         print("Покупок с таким описанием не найдено.")

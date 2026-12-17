@@ -16,14 +16,35 @@ class CategoryTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.db = Path(directory.name) / "журнал.sqlite3"
 
-    def cli(self, *args, check=True):
+    def cli(self, *args, check=True, answer=None):
         return subprocess.run(
             [sys.executable, str(PROGRAM), "--db", str(self.db), *args],
-            check=check, capture_output=True, text=True,
+            check=check, capture_output=True, text=True, input=answer,
         )
 
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
+
+    def test_delete_shows_the_purchase_and_removes_only_the_confirmed_row(self):
+        self.cli("add", "19,50", "Чай", "--date", "2026-12-17", "--category", "Кафе")
+        self.cli("add", "42", "Билет", "--date", "2026-12-16")
+        result = self.cli("delete", "1", answer=" Да \n")
+        self.assertIn("Покупка №1  2026-12-17  19,50 ₽  Чай  [Кафе]", result.stdout)
+        self.assertIn("Покупка №1 удалена.", result.stdout)
+        self.assertEqual(self.cli("list").stdout.strip(), "2  2026-12-16  42,00 ₽  Билет  [Без категории]")
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 42,00 ₽")
+        missing = self.cli("delete", "1", check=False, answer="да\n")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("Покупка №1 не найдена", missing.stderr)
+
+    def test_delete_requires_an_explicit_confirmation(self):
+        self.cli("add", "19,50", "Чай")
+        for answer in ("нет\n", "\n", "давай\n", ""):
+            with self.subTest(answer=answer):
+                result = self.cli("delete", "1", answer=answer)
+                self.assertIn("Удаление отменено.", result.stdout)
+                self.assertEqual(self.cli("total").stdout.strip(), "Всего 19,50 ₽")
+        self.assertEqual(self.cli("delete", "0", check=False, answer="да\n").returncode, 2)
 
     def test_edit_updates_selected_fields_of_one_purchase(self):
         self.cli("add", "12", "Хлеб", "--date", "2026-12-08", "--category", "Еда")
