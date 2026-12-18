@@ -1,3 +1,4 @@
+import csv
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +25,35 @@ class CategoryTests(unittest.TestCase):
 
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
+
+    def test_export_preserves_fields_order_and_exact_rubles(self):
+        note = 'Чай; "Иван-чай"\nс мятой'
+        self.cli("add", "0,01", note, "--category", "Еда; напитки", "--date", "2026-12-10")
+        self.cli("add", "999999999999.99", "Билет", "--date", "2026-12-09")
+        self.cli("add", "5", "Вода", "--date", "2026-12-10")
+        destination = self.db.with_suffix(".csv")
+        self.cli("export", str(destination))
+        with destination.open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual(list(csv.reader(stream, delimiter=";")), [
+                ["Номер", "Дата", "Сумма", "Описание", "Категория"],
+                ["3", "2026-12-10", "5,00", "Вода", ""],
+                ["1", "2026-12-10", "0,01", note, "Еда; напитки"],
+                ["2", "2026-12-09", "999999999999,99", "Билет", ""],
+            ])
+
+    def test_export_empty_ledger_and_existing_destination(self):
+        destination = self.db.with_suffix(".csv")
+        self.cli("export", str(destination))
+        self.assertEqual(destination.read_text(encoding="utf-8-sig").splitlines(),
+                         ["Номер;Дата;Сумма;Описание;Категория"])
+        self.cli("add", "4", "Чай")
+        original = destination.read_bytes()
+        blocked = self.cli("export", str(destination), check=False)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("уже существует", blocked.stderr)
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertEqual(self.cli("export", str(self.db), check=False).returncode, 1)
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 4,00 ₽")
 
     def test_delete_shows_the_purchase_and_removes_only_the_confirmed_row(self):
         self.cli("add", "19,50", "Чай", "--date", "2026-12-17", "--category", "Кафе")
@@ -153,6 +183,11 @@ class CategoryTests(unittest.TestCase):
                 kopecks INTEGER NOT NULL CHECK (kopecks > 0), note TEXT NOT NULL
             )""")
             db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
+        destination = self.db.with_suffix(".csv")
+        self.cli("export", str(destination))
+        with destination.open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual(list(csv.reader(stream, delimiter=";"))[1:],
+                             [["7", "2026-12-08", "12,34", "Хлеб", ""]])
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 12,34 ₽")
         old_purchase = "7  2026-12-08  12,34 ₽  Хлеб  [Без категории]"
         self.assertEqual(self.cli("list", "--search", "ХЛЕБ").stdout.strip(), old_purchase)

@@ -1,11 +1,13 @@
 """Личный журнал расходов в рублях. Примеры запуска — в README."""
 
 import argparse
+import csv
 import re
 import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 UNCATEGORIZED = "Без категории"
@@ -22,9 +24,13 @@ def parse_amount(value):
     return kopecks
 
 
-def format_amount(kopecks):
+def format_rubles(kopecks):
     rubles, fraction = divmod(kopecks, 100)
-    return f"{rubles},{fraction:02d} ₽"
+    return f"{rubles},{fraction:02d}"
+
+
+def format_amount(kopecks):
+    return f"{format_rubles(kopecks)} ₽"
 
 
 def parse_category(value):
@@ -68,6 +74,31 @@ def format_purchase(entry_id, day, kopecks, note, category):
     return f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{category or UNCATEGORIZED}]"
 
 
+def export_csv(db, destination):
+    category_column = "category" if has_category_column(db) else "NULL"
+    rows = db.execute(
+        f"SELECT id, spent_on, kopecks, note, {category_column} FROM expenses "
+        "ORDER BY spent_on DESC, id DESC"
+    )
+    count = 0
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "export.csv"
+        with staged.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream, delimiter=";")
+            writer.writerow(("Номер", "Дата", "Сумма", "Описание", "Категория"))
+            for entry_id, day, kopecks, note, category in rows:
+                writer.writerow((entry_id, day, format_rubles(kopecks), note, category))
+                count += 1
+        # Резервируем свободное имя перед переносом готового файла.
+        destination.touch(exist_ok=False)
+        try:
+            staged.replace(destination)
+        except OSError:
+            destination.unlink()
+            raise
+    return count
+
+
 def delete_purchase(db, purchase_id, parser):
     purchase = db.execute(
         "SELECT id, spent_on, kopecks, note, category FROM expenses WHERE id = ?", (purchase_id,),
@@ -108,6 +139,8 @@ def main():
         "--search", type=str.strip, metavar="ТЕКСТ", help="найти текст в описании без учёта регистра",
     )
     commands.add_parser("total", help="показать общую сумму расходов")
+    export = commands.add_parser("export", help="сохранить все покупки в CSV")
+    export.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для нового CSV-файла")
     edit = commands.add_parser("edit", help="исправить покупку по номеру из списка")
     edit.add_argument("id", type=parse_purchase_id, metavar="НОМЕР", help="номер покупки из списка")
     edit.add_argument("--amount", type=parse_amount, metavar="СУММА", help="новая сумма в рублях")
@@ -143,6 +176,15 @@ def main():
                 amounts = db.execute("SELECT kopecks FROM expenses")
                 total = sum(kopecks for (kopecks,) in amounts)
                 print(f"Всего {format_amount(total)}")
+                return
+            if args.command == "export":
+                try:
+                    count = export_csv(db, args.file)
+                except FileExistsError:
+                    export.exit(1, f"Файл «{args.file}» уже существует. Выбери другое имя.\n")
+                except OSError as exc:
+                    export.exit(1, f"Не удалось сохранить CSV «{args.file}»: {exc}\n")
+                print(f"Экспортировано покупок: {count}. Файл: {args.file}")
                 return
             if not has_category_column(db):
                 db.execute("BEGIN IMMEDIATE")
