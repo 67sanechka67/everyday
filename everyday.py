@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 
 UNCATEGORIZED = "Без категории"
+CSV_HEADER = ("Номер", "Дата", "Сумма", "Описание", "Категория")
 
 
 def parse_amount(value):
@@ -85,7 +86,7 @@ def export_csv(db, destination):
         staged = Path(directory) / "export.csv"
         with staged.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream, delimiter=";")
-            writer.writerow(("Номер", "Дата", "Сумма", "Описание", "Категория"))
+            writer.writerow(CSV_HEADER)
             for entry_id, day, kopecks, note, category in rows:
                 writer.writerow((entry_id, day, format_rubles(kopecks), note, category))
                 count += 1
@@ -97,6 +98,53 @@ def export_csv(db, destination):
             destination.unlink()
             raise
     return count
+
+
+def read_csv_purchases(source):
+    purchases = []
+    with source.open(encoding="utf-8-sig", newline="") as stream:
+        # Описание из SQLite может быть длиннее стандартного предела поля CSV в 128 КиБ.
+        csv.field_size_limit(2**31 - 1)
+        reader = csv.reader(stream, delimiter=";", strict=True)
+        line = 1
+        try:
+            if tuple(next(reader, ())) != CSV_HEADER:
+                raise ValueError("Строка 1. Ожидается заголовок " + ";".join(CSV_HEADER))
+            line = reader.line_num + 1
+            for row in reader:
+                if len(row) != len(CSV_HEADER):
+                    raise ValueError(f"Строка {line}. Ожидается пять столбцов.")
+                number, day, amount, note, category = row
+                entry_id = parse_purchase_id(number)
+                fields = (
+                    parse_spent_on(day).isoformat(), parse_amount(amount),
+                    parse_note(note), parse_category(category) if category else None,
+                )
+                purchases.append((line, entry_id, fields))
+                line = reader.line_num + 1
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(f"Строка {line}. {exc}") from exc
+        except csv.Error as exc:
+            raise ValueError(f"Строка {line}. Ошибка формата CSV.") from exc
+    return purchases
+
+
+def import_purchases(db, purchases):
+    added = 0
+    for line, entry_id, fields in purchases:
+        existing = db.execute(
+            "SELECT spent_on, kopecks, note, NULLIF(category, '') FROM expenses WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if existing is None:
+            db.execute(
+                "INSERT INTO expenses (id, spent_on, kopecks, note, category) VALUES (?, ?, ?, ?, ?)",
+                (entry_id, *fields),
+            )
+            added += 1
+        elif existing != fields:
+            raise ValueError(f"Строка {line}. Номер {entry_id} уже занят другой покупкой.")
+    return added
 
 
 def delete_purchase(db, purchase_id, parser):
@@ -141,6 +189,8 @@ def main():
     commands.add_parser("total", help="показать общую сумму расходов")
     export = commands.add_parser("export", help="сохранить все покупки в CSV")
     export.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для нового CSV-файла")
+    importer = commands.add_parser("import", help="загрузить покупки из CSV")
+    importer.add_argument("file", type=Path, metavar="ФАЙЛ", help="CSV-файл в формате команды export")
     edit = commands.add_parser("edit", help="исправить покупку по номеру из списка")
     edit.add_argument("id", type=parse_purchase_id, metavar="НОМЕР", help="номер покупки из списка")
     edit.add_argument("--amount", type=parse_amount, metavar="СУММА", help="новая сумма в рублях")
@@ -158,11 +208,21 @@ def main():
         edit.error("Укажи новую сумму, описание, дату или изменение категории.")
     if args.command == "list" and args.search == "":
         listing.error("Введи текст для поиска.")
+    if args.command == "import":
+        try:
+            purchases = read_csv_purchases(args.file)
+        except UnicodeDecodeError:
+            importer.exit(1, "Не удалось прочитать CSV. Сохрани файл в кодировке UTF-8.\n")
+        except (OSError, ValueError) as exc:
+            importer.exit(1, f"Не удалось прочитать CSV «{args.file}». {exc}\n")
 
     path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
+            if args.command == "import":
+                # Проверка занятых номеров, обновление схемы и вставки идут в одной транзакции.
+                db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS expenses (
                     id INTEGER PRIMARY KEY,
@@ -187,7 +247,8 @@ def main():
                 print(f"Экспортировано покупок: {count}. Файл: {args.file}")
                 return
             if not has_category_column(db):
-                db.execute("BEGIN IMMEDIATE")
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
                 # Другой процесс мог обновить журнал, пока мы ждали блокировку.
                 if not has_category_column(db):
                     db.execute("ALTER TABLE expenses ADD COLUMN category TEXT")
@@ -215,6 +276,12 @@ def main():
                 message = f"Покупка №{args.id} обновлена."
             elif args.command == "delete":
                 message = delete_purchase(db, args.id, delete)
+            elif args.command == "import":
+                try:
+                    added = import_purchases(db, purchases)
+                except ValueError as exc:
+                    importer.exit(1, f"Импорт отменён. {exc}\n")
+                message = f"Добавлено покупок: {added}. Уже в журнале: {len(purchases) - added}."
             else:
                 query = "SELECT id, spent_on, kopecks, note, category FROM expenses"
                 parameters = ()

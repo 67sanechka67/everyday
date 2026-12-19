@@ -55,6 +55,51 @@ class CategoryTests(unittest.TestCase):
         self.assertEqual(self.cli("export", str(self.db), check=False).returncode, 1)
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 4,00 ₽")
 
+    def test_import_round_trip_and_repeat(self):
+        note = 'Чай; "Иван-чай"\r\nс мятой'
+        self.cli("add", "0,01", note, "--category", "Еда; напитки", "--date", "2024-02-29")
+        self.cli("add", "999999999999.99", "Билет", "--date", "2024-02-29")
+        exported = self.db.with_suffix(".csv")
+        self.cli("export", str(exported))
+        self.db = self.db.with_name("копия.sqlite3")
+        self.assertIn("Добавлено покупок: 2", self.cli("import", str(exported)).stdout)
+        self.assertIn("Уже в журнале: 2", self.cli("import", str(exported)).stdout)
+        repeated = self.db.with_suffix(".csv")
+        self.cli("export", str(repeated))
+        self.assertEqual(repeated.read_bytes(), exported.read_bytes())
+
+    def test_import_rejects_invalid_rows_before_writing(self):
+        source = self.db.with_suffix(".csv")
+        prefix = "Номер;Дата;Сумма;Описание;Категория\n1;2026-12-08;1,01;Хлеб;\n"
+        for row in (
+            "0;2026-12-09;2;Чай;", "2;2026-02-29;2;Чай;", "2;2026-12-09;0;Чай;",
+            "2;2026-12-09;2;   ;", "2;2026-12-09;2;Чай", '2;2026-12-09;2;"Чай;',
+        ):
+            with self.subTest(row=row):
+                source.write_text(prefix + row + "\n", encoding="utf-8")
+                result = self.cli("import", str(source), check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Строка 3", result.stderr)
+                self.assertFalse(self.db.exists())
+
+    def test_import_rolls_back_conflict_in_legacy_ledger(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute("""CREATE TABLE expenses (
+                id INTEGER PRIMARY KEY, spent_on TEXT NOT NULL,
+                kopecks INTEGER NOT NULL CHECK (kopecks > 0), note TEXT NOT NULL
+            )""")
+            db.execute("INSERT INTO expenses VALUES (7, '2026-12-08', 1234, 'Хлеб')")
+        source = self.db.with_suffix(".csv")
+        source.write_text("Номер;Дата;Сумма;Описание;Категория\n"
+                          "8;2026-12-09;2;Чай;Еда\n7;2026-12-08;1;Хлеб;\n", encoding="utf-8")
+        result = self.cli("import", str(source), check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Строка 3", result.stderr)
+        self.assertIn("Номер 7", result.stderr)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT * FROM expenses").fetchall(),
+                             [(7, "2026-12-08", 1234, "Хлеб")])
+
     def test_delete_shows_the_purchase_and_removes_only_the_confirmed_row(self):
         self.cli("add", "19,50", "Чай", "--date", "2026-12-17", "--category", "Кафе")
         self.cli("add", "42", "Билет", "--date", "2026-12-16")
