@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -25,6 +26,41 @@ class CategoryTests(unittest.TestCase):
 
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
+
+    def test_backup_includes_committed_wal_rows_and_is_independent(self):
+        self.cli("add", "12,34", "Хлеб", "--category", "Еда")
+        snapshot = self.db.with_name("копия.sqlite3")
+        with closing(sqlite3.connect(self.db)) as journal:
+            journal.execute("PRAGMA journal_mode=WAL")
+            journal.execute("PRAGMA wal_autocheckpoint=0")
+            journal.execute("CREATE TABLE labels (name TEXT)")
+            journal.execute("INSERT INTO labels VALUES ('поездка')")
+            journal.execute("UPDATE expenses SET kopecks = 1235")
+            journal.commit()
+            journal.execute("UPDATE expenses SET kopecks = 1")
+            self.cli("backup", str(snapshot))
+            journal.commit()
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,01 ₽")
+        with closing(sqlite3.connect(snapshot)) as copy:
+            self.assertEqual(copy.execute("SELECT kopecks, category FROM expenses").fetchall(), [(1235, "Еда")])
+            self.assertEqual(copy.execute("SELECT name FROM labels").fetchall(), [("поездка",)])
+            self.assertEqual(copy.execute("PRAGMA quick_check").fetchone(), ("ok",))
+            self.assertEqual(copy.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+
+    def test_backup_preserves_existing_files_and_requires_a_source(self):
+        snapshot = self.db.with_name("копия.sqlite3")
+        self.assertEqual(self.cli("backup", str(snapshot), check=False).returncode, 1)
+        self.assertFalse(self.db.exists())
+        self.assertFalse(snapshot.exists())
+        self.cli("add", "7", "Билет")
+        snapshot.write_bytes(b"previous backup")
+        result = self.cli("backup", str(snapshot), check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("уже существует", result.stderr)
+        self.assertEqual(snapshot.read_bytes(), b"previous backup")
+        for destination in (self.db, Path(str(self.db) + "-wal")):
+            self.assertEqual(self.cli("backup", str(destination), check=False).returncode, 1)
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 7,00 ₽")
 
     def test_export_preserves_fields_order_and_exact_rubles(self):
         note = 'Чай; "Иван-чай"\nс мятой'

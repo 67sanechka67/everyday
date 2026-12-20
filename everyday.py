@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import os
 import re
 import sqlite3
 from contextlib import closing
@@ -75,6 +76,49 @@ def format_purchase(entry_id, day, kopecks, note, category):
     return f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{category or UNCATEGORIZED}]"
 
 
+def publish_new_file(staged, destination):
+    try:
+        os.link(staged, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Если жёсткая ссылка недоступна, резервируем свободное имя перед переносом.
+        destination.touch(exist_ok=False)
+        try:
+            staged.replace(destination)
+        except OSError:
+            destination.unlink()
+            raise
+
+
+def backup_database(source, destination):
+    if os.path.lexists(destination):
+        raise FileExistsError(destination)
+    if not source.is_file():
+        raise ValueError("Укажи существующий файл журнала.")
+    source = source.resolve()
+    target = destination.resolve()
+    suffixes = ("-wal", "-shm", "-journal")
+    if target in (source.with_name(source.name + suffix) for suffix in suffixes):
+        raise ValueError("Выбери для копии другое имя. Это служебный файл журнала.")
+    if any(os.path.lexists(target.with_name(target.name + suffix)) for suffix in suffixes):
+        raise ValueError("Выбери другое имя для копии. Рядом есть служебные файлы SQLite с таким именем.")
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "backup.sqlite3"
+        staged.touch(mode=0o600)
+        with closing(sqlite3.connect(staged)) as copy:
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as journal:
+                journal.execute("BEGIN")
+                columns = {row[1] for row in journal.execute("PRAGMA table_info(expenses)")}
+                if not {"id", "spent_on", "kopecks", "note"}.issubset(columns):
+                    raise ValueError("В базе нет таблицы покупок Everyday нужного формата.")
+                journal.backup(copy)
+            copy.execute("PRAGMA journal_mode=DELETE")
+            if copy.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise ValueError("Копия не прошла проверку целостности SQLite.")
+        publish_new_file(staged, destination)
+
+
 def export_csv(db, destination):
     category_column = "category" if has_category_column(db) else "NULL"
     rows = db.execute(
@@ -90,13 +134,7 @@ def export_csv(db, destination):
             for entry_id, day, kopecks, note, category in rows:
                 writer.writerow((entry_id, day, format_rubles(kopecks), note, category))
                 count += 1
-        # Резервируем свободное имя перед переносом готового файла.
-        destination.touch(exist_ok=False)
-        try:
-            staged.replace(destination)
-        except OSError:
-            destination.unlink()
-            raise
+        publish_new_file(staged, destination)
     return count
 
 
@@ -187,6 +225,8 @@ def main():
         "--search", type=str.strip, metavar="ТЕКСТ", help="найти текст в описании без учёта регистра",
     )
     commands.add_parser("total", help="показать общую сумму расходов")
+    backup = commands.add_parser("backup", help="создать резервную копию журнала SQLite")
+    backup.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для новой копии")
     export = commands.add_parser("export", help="сохранить все покупки в CSV")
     export.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для нового CSV-файла")
     importer = commands.add_parser("import", help="загрузить покупки из CSV")
@@ -217,6 +257,15 @@ def main():
             importer.exit(1, f"Не удалось прочитать CSV «{args.file}». {exc}\n")
 
     path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
+    if args.command == "backup":
+        try:
+            backup_database(path, args.file)
+        except FileExistsError:
+            backup.exit(1, f"Файл «{args.file}» уже существует. Выбери другое имя.\n")
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            backup.exit(1, f"Не удалось создать копию журнала «{path}». {exc}\n")
+        print(f"Резервная копия сохранена в «{args.file}».")
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
