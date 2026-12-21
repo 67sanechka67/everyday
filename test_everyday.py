@@ -27,6 +27,58 @@ class CategoryTests(unittest.TestCase):
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
 
+    def test_restore_preserves_current_journal_before_replacing_it(self):
+        snapshot = self.db.with_name("снимок.sqlite3")
+        safety = self.db.with_name("до-замены.sqlite3")
+        self.cli("add", "12,34", "Хлеб", "--category", "Еда")
+        self.cli("backup", str(snapshot))
+        with closing(sqlite3.connect(self.db)) as current:
+            old_size = current.execute("PRAGMA page_size").fetchone()[0]
+            current.execute(f"PRAGMA page_size={8192 if old_size == 4096 else 4096}")
+            current.execute("VACUUM")
+            current.execute("PRAGMA journal_mode=WAL")
+        self.cli("add", "42", "Билет")
+        blocked = self.cli("restore", str(snapshot), check=False)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("--save-current", blocked.stderr)
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 54,34 ₽")
+        self.cli("restore", str(snapshot), "--save-current", str(safety))
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 12,34 ₽")
+        with closing(sqlite3.connect(self.db)) as current:
+            self.assertEqual(current.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+        self.db = safety
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 54,34 ₽")
+        self.assertIn("Билет", self.cli("list").stdout)
+
+    def test_restore_to_new_path_and_reject_same_or_existing_safety_file(self):
+        snapshot = self.db.with_name("снимок.sqlite3")
+        self.cli("add", "5", "Чай")
+        self.cli("backup", str(snapshot))
+        self.db = self.db.parent / "новая папка" / "журнал.sqlite3"
+        self.cli("restore", str(snapshot))
+        self.cli("add", "1", "Пакет")
+        old_snapshot = snapshot.read_bytes()
+        for source, safety in ((snapshot, self.db), (snapshot, snapshot), (self.db, self.db.with_suffix(".old"))):
+            result = self.cli("restore", str(source), "--save-current", str(safety), check=False)
+            self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 6,00 ₽")
+        self.assertEqual(snapshot.read_bytes(), old_snapshot)
+
+    def test_restore_invalid_snapshot_preserves_current_data(self):
+        snapshot = self.db.with_name("чужая.sqlite3")
+        safety = self.db.with_name("до-замены.sqlite3")
+        self.cli("add", "17", "Молоко")
+        with closing(sqlite3.connect(snapshot)) as other:
+            other.execute("CREATE VIEW expenses AS SELECT 1 AS id, '' AS spent_on, 1 AS kopecks, '' AS note")
+        for kind in ("view", "broken"):
+            with self.subTest(kind=kind):
+                if kind == "broken":
+                    snapshot.write_bytes(b"not a database")
+                self.assertEqual(self.cli("restore", str(snapshot), "--save-current", str(safety),
+                                          check=False).returncode, 1)
+                self.assertEqual(self.cli("total").stdout.strip(), "Всего 17,00 ₽")
+                self.assertFalse(safety.exists())
+
     def test_backup_includes_committed_wal_rows_and_is_independent(self):
         self.cli("add", "12,34", "Хлеб", "--category", "Еда")
         snapshot = self.db.with_name("копия.sqlite3")

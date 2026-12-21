@@ -91,11 +91,9 @@ def publish_new_file(staged, destination):
             raise
 
 
-def backup_database(source, destination):
+def check_new_database_path(source, destination):
     if os.path.lexists(destination):
         raise FileExistsError(destination)
-    if not source.is_file():
-        raise ValueError("Укажи существующий файл журнала.")
     source = source.resolve()
     target = destination.resolve()
     suffixes = ("-wal", "-shm", "-journal")
@@ -103,20 +101,76 @@ def backup_database(source, destination):
         raise ValueError("Выбери для копии другое имя. Это служебный файл журнала.")
     if any(os.path.lexists(target.with_name(target.name + suffix)) for suffix in suffixes):
         raise ValueError("Выбери другое имя для копии. Рядом есть служебные файлы SQLite с таким именем.")
+
+
+def save_snapshot(journal, destination):
+    kind = journal.execute("SELECT type FROM sqlite_master WHERE name = 'expenses' COLLATE NOCASE").fetchone()
+    columns = {row[1]: (row[2].upper(), row[5]) for row in journal.execute("PRAGMA table_info(expenses)")}
+    if (
+        kind != ("table",)
+        or columns.get("id") != ("INTEGER", 1)
+        or not {"spent_on", "kopecks", "note"}.issubset(columns)
+    ):
+        raise ValueError("В базе нет таблицы покупок Everyday нужного формата.")
     with TemporaryDirectory(dir=destination.parent) as directory:
         staged = Path(directory) / "backup.sqlite3"
         staged.touch(mode=0o600)
         with closing(sqlite3.connect(staged)) as copy:
-            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as journal:
-                journal.execute("BEGIN")
-                columns = {row[1] for row in journal.execute("PRAGMA table_info(expenses)")}
-                if not {"id", "spent_on", "kopecks", "note"}.issubset(columns):
-                    raise ValueError("В базе нет таблицы покупок Everyday нужного формата.")
-                journal.backup(copy)
+            journal.backup(copy)
             copy.execute("PRAGMA journal_mode=DELETE")
             if copy.execute("PRAGMA quick_check").fetchone() != ("ok",):
                 raise ValueError("Копия не прошла проверку целостности SQLite.")
         publish_new_file(staged, destination)
+
+
+def backup_database(source, destination):
+    check_new_database_path(source, destination)
+    if not source.is_file():
+        raise ValueError("Укажи существующий файл журнала.")
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as journal:
+        journal.execute("BEGIN")
+        save_snapshot(journal, destination)
+
+
+def restore_database(source, destination, save_current):
+    if not source.is_file():
+        raise ValueError("Укажи существующий файл резервной копии.")
+    if not os.path.lexists(destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        backup_database(source, destination)
+        return
+    if not destination.is_file() or source.samefile(destination):
+        raise ValueError("Выбери для журнала отдельный файл, отличный от резервной копии.")
+    if save_current is None:
+        raise ValueError("Журнал уже существует. Укажи --save-current ФАЙЛ для сохранения текущих данных.")
+    check_new_database_path(source, save_current)
+    check_new_database_path(destination, save_current)
+
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "restore.sqlite3"
+        backup_database(source, staged)
+        with closing(sqlite3.connect(staged)) as snapshot:
+            uri = destination.resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True)) as current:
+                # После COMMIT режим EXCLUSIVE удерживает блокировку до закрытия соединения.
+                # Так запись между сохранением старой базы и восстановлением невозможна.
+                current.execute("PRAGMA locking_mode=EXCLUSIVE")
+                current.execute("BEGIN EXCLUSIVE")
+                current.commit()
+                save_snapshot(current, save_current)
+                # SQLite меняет размер страницы при восстановлении только вне режима WAL.
+                resize_wal = (
+                    current.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                    and current.execute("PRAGMA page_size").fetchone() != snapshot.execute("PRAGMA page_size").fetchone()
+                )
+                if resize_wal:
+                    current.execute("PRAGMA journal_mode=DELETE")
+                try:
+                    snapshot.backup(current)
+                finally:
+                    if resize_wal:
+                        current.execute("PRAGMA journal_mode=WAL")
+    return save_current
 
 
 def export_csv(db, destination):
@@ -227,6 +281,9 @@ def main():
     commands.add_parser("total", help="показать общую сумму расходов")
     backup = commands.add_parser("backup", help="создать резервную копию журнала SQLite")
     backup.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для новой копии")
+    restore = commands.add_parser("restore", help="восстановить журнал из резервной копии")
+    restore.add_argument("file", type=Path, metavar="КОПИЯ", help="резервная копия SQLite")
+    restore.add_argument("--save-current", type=Path, metavar="ФАЙЛ", help="сохранить текущий журнал перед заменой")
     export = commands.add_parser("export", help="сохранить все покупки в CSV")
     export.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для нового CSV-файла")
     importer = commands.add_parser("import", help="загрузить покупки из CSV")
@@ -257,6 +314,17 @@ def main():
             importer.exit(1, f"Не удалось прочитать CSV «{args.file}». {exc}\n")
 
     path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
+    if args.command == "restore":
+        try:
+            saved = restore_database(args.file, path, args.save_current)
+        except FileExistsError as exc:
+            restore.exit(1, f"Файл уже существует. Выбери свободное имя. {exc}\n")
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            restore.exit(1, f"Не удалось восстановить журнал «{path}». {exc}\n")
+        if saved is not None:
+            print(f"Прежний журнал сохранён в «{saved}».")
+        print(f"Журнал восстановлен в «{path}».")
+        return
     if args.command == "backup":
         try:
             backup_database(path, args.file)
