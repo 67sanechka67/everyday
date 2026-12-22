@@ -15,12 +15,16 @@ UNCATEGORIZED = "Без категории"
 CSV_HEADER = ("Номер", "Дата", "Сумма", "Описание", "Категория")
 
 
-def parse_amount(value):
+def parse_rubles(value):
     match = re.fullmatch(r"([0-9]{1,12})(?:[.,]([0-9]{1,2}))?", value)
     if match is None:
         raise argparse.ArgumentTypeError("Укажи сумму в рублях, например 125,50.")
     rubles, fraction = match.groups()
-    kopecks = int(rubles) * 100 + int((fraction or "").ljust(2, "0"))
+    return int(rubles) * 100 + int((fraction or "").ljust(2, "0"))
+
+
+def parse_amount(value):
+    kopecks = parse_rubles(value)
     if kopecks == 0:
         raise argparse.ArgumentTypeError("Сумма должна быть больше нуля.")
     return kopecks
@@ -66,6 +70,34 @@ def parse_spent_on(value):
         return date.fromisoformat(value)
     except ValueError:
         raise argparse.ArgumentTypeError(error) from None
+
+
+def parse_month(value):
+    try:
+        parse_spent_on(value + "-01")
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError("Укажи месяц в формате ГГГГ-ММ, например 2026-12.") from None
+    return value
+
+
+def monthly_budget(db, month, kopecks):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS monthly_budgets (
+            month TEXT NOT NULL PRIMARY KEY,
+            kopecks INTEGER NOT NULL CHECK (kopecks >= 0)
+        )
+    """)
+    if kopecks is None:
+        row = db.execute("SELECT kopecks FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
+        if row is None:
+            return f"Бюджет на {month} ещё не задан."
+        kopecks = row[0]
+    else:
+        db.execute("""
+            INSERT INTO monthly_budgets (month, kopecks) VALUES (?, ?)
+            ON CONFLICT(month) DO UPDATE SET kopecks = excluded.kopecks
+        """, (month, kopecks))
+    return f"Бюджет на {month} — {format_amount(kopecks)}."
 
 
 def has_category_column(db):
@@ -279,6 +311,11 @@ def main():
         "--search", type=str.strip, metavar="ТЕКСТ", help="найти текст в описании без учёта регистра",
     )
     commands.add_parser("total", help="показать общую сумму расходов")
+    budget = commands.add_parser("budget", help="задать или посмотреть месячный бюджет")
+    budget.add_argument("amount", nargs="?", type=parse_rubles, metavar="СУММА",
+                        help="бюджет в рублях (без суммы — показать сохранённый)")
+    budget.add_argument("--month", type=parse_month, metavar="ГГГГ-ММ",
+                        help="месяц бюджета (по умолчанию текущий)")
     backup = commands.add_parser("backup", help="создать резервную копию журнала SQLite")
     backup.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для новой копии")
     restore = commands.add_parser("restore", help="восстановить журнал из резервной копии")
@@ -363,7 +400,7 @@ def main():
                     export.exit(1, f"Не удалось сохранить CSV «{args.file}»: {exc}\n")
                 print(f"Экспортировано покупок: {count}. Файл: {args.file}")
                 return
-            if not has_category_column(db):
+            if args.command != "budget" and not has_category_column(db):
                 if not db.in_transaction:
                     db.execute("BEGIN IMMEDIATE")
                 # Другой процесс мог обновить журнал, пока мы ждали блокировку.
@@ -372,7 +409,9 @@ def main():
                 if args.command == "delete":
                     # Освобождаем блокировку старого журнала до запроса подтверждения.
                     db.commit()
-            if args.command == "add":
+            if args.command == "budget":
+                message = monthly_budget(db, args.month or date.today().isoformat()[:7], args.amount)
+            elif args.command == "add":
                 row = db.execute(
                     "INSERT INTO expenses (spent_on, kopecks, note, category) VALUES (?, ?, ?, ?)",
                     ((args.date or date.today()).isoformat(), args.amount, args.note, args.category),

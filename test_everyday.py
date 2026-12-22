@@ -27,6 +27,32 @@ class CategoryTests(unittest.TestCase):
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
 
+    def test_budget_is_saved_and_updated_per_month(self):
+        december = ("--month", "2026-12")
+        january = ("--month", "2027-01")
+        self.assertIn("ещё не задан", self.cli("budget", *december).stdout)
+        self.cli("budget", "25000,50", *december)
+        self.cli("budget", "0", *january)
+        self.assertEqual(self.cli("budget", *december).stdout.strip(), "Бюджет на 2026-12 — 25000,50 ₽.")
+        self.cli("budget", "123.45", *december)
+        self.assertEqual(self.cli("budget", *december).stdout.strip(), "Бюджет на 2026-12 — 123,45 ₽.")
+        self.assertEqual(self.cli("budget", *january).stdout.strip(), "Бюджет на 2027-01 — 0,00 ₽.")
+        self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
+
+    def test_budget_defaults_to_current_month(self):
+        month = date.today().isoformat()[:7]
+        self.cli("budget", "0,01")
+        self.assertEqual(self.cli("budget", "--month", month).stdout.strip(), f"Бюджет на {month} — 0,01 ₽.")
+
+    def test_budget_rejects_invalid_input_before_opening_journal(self):
+        for args in (("1", "--month", "2026-00"), ("1", "--month", "0000-01"),
+                     ("1", "--month", "2026-1"), ("1", "--month", "2026-13"),
+                     ("-1",), ("5,001",)):
+            with self.subTest(args=args):
+                result = self.cli("budget", *args, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(self.db.exists())
+
     def test_restore_preserves_current_journal_before_replacing_it(self):
         snapshot = self.db.with_name("снимок.sqlite3")
         safety = self.db.with_name("до-замены.sqlite3")
