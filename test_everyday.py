@@ -44,6 +44,29 @@ class CategoryTests(unittest.TestCase):
         self.cli("budget", "0,01")
         self.assertEqual(self.cli("budget", "--month", month).stdout.strip(), f"Бюджет на {month} — 0,01 ₽.")
 
+    def test_remaining_budget_uses_purchase_dates_and_exact_kopecks(self):
+        month = ("--month", "2024-02")
+        self.cli("budget", "100", *month)
+        for day, amount in (("2024-01-31", "40"), ("2024-02-01", "20.50"),
+                            ("2024-02-29", "10,01"), ("2024-03-01", "70")):
+            self.cli("add", amount, "Проезд", "--date", day)
+        self.assertEqual(self.cli("budget", "--remaining", *month).stdout.splitlines(), [
+            "Бюджет на 2024-02 — 100,00 ₽.", "Потрачено 30,51 ₽", "Остаток 69,49 ₽",
+        ])
+        self.cli("budget", "30,51", *month)
+        self.assertIn("Остаток 0,00 ₽", self.cli("budget", "--remaining", *month).stdout)
+        self.cli("add", "0,01", "Пакет", "--date", "2024-02-29")
+        self.assertIn("Перерасход 0,01 ₽", self.cli("budget", "--remaining", *month).stdout)
+
+    def test_remaining_budget_distinguishes_unset_and_zero(self):
+        self.assertIn("ещё не задан", self.cli("budget", "--remaining").stdout)
+        self.cli("budget", "0")
+        self.assertIn("Остаток 0,00 ₽", self.cli("budget", "--remaining").stdout)
+        self.cli("add", "0,50", "Пакет")
+        self.assertIn("Перерасход 0,50 ₽", self.cli("budget", "--remaining").stdout)
+        self.assertEqual(self.cli("budget", "10", "--remaining", check=False).returncode, 2)
+        self.assertIn("Перерасход 0,50 ₽", self.cli("budget", "--remaining").stdout)
+
     def test_budget_rejects_invalid_input_before_opening_journal(self):
         for args in (("1", "--month", "2026-00"), ("1", "--month", "0000-01"),
                      ("1", "--month", "2026-1"), ("1", "--month", "2026-13"),

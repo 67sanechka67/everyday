@@ -80,24 +80,41 @@ def parse_month(value):
     return value
 
 
-def monthly_budget(db, month, kopecks):
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS monthly_budgets (
-            month TEXT NOT NULL PRIMARY KEY,
-            kopecks INTEGER NOT NULL CHECK (kopecks >= 0)
-        )
-    """)
+def read_monthly_budget(db, month):
+    # В журналах ранних версий может ещё не быть таблицы бюджетов.
+    table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monthly_budgets'").fetchone()
+    if table is None:
+        return None
+    row = db.execute("SELECT kopecks FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
+    return row[0] if row is not None else None
+
+
+def monthly_budget(db, month, kopecks, remaining=False):
     if kopecks is None:
-        row = db.execute("SELECT kopecks FROM monthly_budgets WHERE month = ?", (month,)).fetchone()
-        if row is None:
+        # Бюджет и покупки должны отражать одно состояние журнала.
+        db.execute("BEGIN")
+        kopecks = read_monthly_budget(db, month)
+        if kopecks is None:
             return f"Бюджет на {month} ещё не задан."
-        kopecks = row[0]
     else:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS monthly_budgets (
+                month TEXT NOT NULL PRIMARY KEY,
+                kopecks INTEGER NOT NULL CHECK (kopecks >= 0)
+            )
+        """)
         db.execute("""
             INSERT INTO monthly_budgets (month, kopecks) VALUES (?, ?)
             ON CONFLICT(month) DO UPDATE SET kopecks = excluded.kopecks
         """, (month, kopecks))
-    return f"Бюджет на {month} — {format_amount(kopecks)}."
+    budget = f"Бюджет на {month} — {format_amount(kopecks)}."
+    if not remaining:
+        return budget
+    rows = db.execute("SELECT kopecks FROM expenses WHERE spent_on LIKE ?", (month + "-%",))
+    spent = sum(amount for (amount,) in rows)
+    balance = kopecks - spent
+    label = "Перерасход" if balance < 0 else "Остаток"
+    return f"{budget}\nПотрачено {format_amount(spent)}\n{label} {format_amount(abs(balance))}"
 
 
 def has_category_column(db):
@@ -314,6 +331,7 @@ def main():
     budget = commands.add_parser("budget", help="задать или посмотреть месячный бюджет")
     budget.add_argument("amount", nargs="?", type=parse_rubles, metavar="СУММА",
                         help="бюджет в рублях (без суммы — показать сохранённый)")
+    budget.add_argument("--remaining", action="store_true", help="показать расходы и остаток бюджета за месяц")
     budget.add_argument("--month", type=parse_month, metavar="ГГГГ-ММ",
                         help="месяц бюджета (по умолчанию текущий)")
     backup = commands.add_parser("backup", help="создать резервную копию журнала SQLite")
@@ -336,6 +354,8 @@ def main():
     delete = commands.add_parser("delete", help="удалить покупку после подтверждения")
     delete.add_argument("id", type=parse_purchase_id, metavar="НОМЕР", help="номер покупки из списка")
     args = parser.parse_args()
+    if args.command == "budget" and args.remaining and args.amount is not None:
+        budget.error("Для просмотра остатка укажи --remaining без суммы.")
     if args.command == "edit" and not any(
         (args.amount, args.note, args.date, args.category, args.clear_category)
     ):
@@ -410,7 +430,7 @@ def main():
                     # Освобождаем блокировку старого журнала до запроса подтверждения.
                     db.commit()
             if args.command == "budget":
-                message = monthly_budget(db, args.month or date.today().isoformat()[:7], args.amount)
+                message = monthly_budget(db, args.month or date.today().isoformat()[:7], args.amount, args.remaining)
             elif args.command == "add":
                 row = db.execute(
                     "INSERT INTO expenses (spent_on, kopecks, note, category) VALUES (?, ?, ?, ?)",
