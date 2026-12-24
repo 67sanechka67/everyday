@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -78,6 +78,27 @@ def parse_month(value):
     except argparse.ArgumentTypeError:
         raise argparse.ArgumentTypeError("Укажи месяц в формате ГГГГ-ММ, например 2026-12.") from None
     return value
+
+
+def weekly_summary(db, day):
+    start = day - timedelta(days=day.weekday())
+    end = start + min(timedelta(days=6), date.max - start)
+    rows = db.execute(
+        "SELECT spent_on, kopecks FROM expenses WHERE spent_on BETWEEN ? AND ?",
+        (start.isoformat(), end.isoformat()),
+    )
+    daily_totals = {}
+    purchases = 0
+    for spent_on, kopecks in rows:
+        daily_totals[spent_on] = daily_totals.get(spent_on, 0) + kopecks
+        purchases += 1
+
+    lines = [f"Неделя с {start} по {end}"]
+    for spent_on, amount in sorted(daily_totals.items()):
+        lines.append(f"{spent_on}  {format_amount(amount)}")
+    lines.append(f"Покупок за неделю — {purchases}")
+    lines.append(f"Всего {format_amount(sum(daily_totals.values()))}")
+    return "\n".join(lines)
 
 
 def read_monthly_budget(db, month):
@@ -328,6 +349,9 @@ def main():
         "--search", type=str.strip, metavar="ТЕКСТ", help="найти текст в описании без учёта регистра",
     )
     commands.add_parser("total", help="показать общую сумму расходов")
+    week = commands.add_parser("week", help="показать сводку расходов за неделю")
+    week.add_argument("--date", type=parse_spent_on, metavar="ГГГГ-ММ-ДД",
+                      help="любой день нужной недели (по умолчанию сегодня)")
     budget = commands.add_parser("budget", help="задать или посмотреть месячный бюджет")
     budget.add_argument("amount", nargs="?", type=parse_rubles, metavar="СУММА",
                         help="бюджет в рублях (без суммы — показать сохранённый)")
@@ -410,6 +434,9 @@ def main():
                 amounts = db.execute("SELECT kopecks FROM expenses")
                 total = sum(kopecks for (kopecks,) in amounts)
                 print(f"Всего {format_amount(total)}")
+                return
+            if args.command == "week":
+                print(weekly_summary(db, args.date or date.today()))
                 return
             if args.command == "export":
                 try:

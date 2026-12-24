@@ -27,6 +27,27 @@ class CategoryTests(unittest.TestCase):
     def test_total_is_zero_for_an_empty_ledger(self):
         self.assertEqual(self.cli("total").stdout.strip(), "Всего 0,00 ₽")
 
+    def test_week_groups_purchases_and_includes_both_ends_at_new_year(self):
+        for day, amount in (("2027-01-03", "10"), ("2026-12-27", "99"),
+                            ("2026-12-28", "0,01"), ("2027-01-04", "88"),
+                            ("2026-12-28", "3,50")):
+            self.cli("add", amount, "Проезд", "--date", day)
+        expected = [
+            "Неделя с 2026-12-28 по 2027-01-03", "2026-12-28  3,51 ₽", "2027-01-03  10,00 ₽",
+            "Покупок за неделю — 3", "Всего 13,51 ₽",
+        ]
+        for day in ("2026-12-28", "2027-01-01", "2027-01-03"):
+            with self.subTest(day=day):
+                self.assertEqual(self.cli("week", "--date", day).stdout.splitlines(), expected)
+
+    def test_week_defaults_to_today_and_handles_an_empty_ledger(self):
+        today = date.today().isoformat()
+        summary = self.cli("week").stdout
+        self.assertEqual(summary, self.cli("week", "--date", today).stdout)
+        self.assertEqual(summary.splitlines()[1:], ["Покупок за неделю — 0", "Всего 0,00 ₽"])
+        self.cli("add", "0,01", "Пакет")
+        self.assertIn(f"{today}  0,01 ₽", self.cli("week").stdout)
+
     def test_budget_is_saved_and_updated_per_month(self):
         december = ("--month", "2026-12")
         january = ("--month", "2027-01")
