@@ -7,6 +7,7 @@ import re
 import sqlite3
 from contextlib import closing
 from datetime import date, timedelta
+from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -262,6 +263,69 @@ def export_csv(db, destination):
     return count
 
 
+def export_html(db, month, destination):
+    # Отчёт не изменяет старую схему; бюджет и покупки читаются из одного снимка.
+    db.execute("BEGIN")
+    category_column = "category" if has_category_column(db) else "NULL"
+    rows = db.execute(
+        f"SELECT spent_on, kopecks, note, {category_column} FROM expenses "
+        "WHERE spent_on LIKE ? ORDER BY spent_on DESC, id DESC", (month + "-%",)
+    )
+    totals = {}
+    purchases = []
+    for day, amount, note, category in rows:
+        category = category or UNCATEGORIZED
+        totals[category] = totals.get(category, 0) + amount
+        purchases.append(
+            f"<tr><td>{escape(day)}</td><td>{escape(note)}</td>"
+            f"<td>{escape(category)}</td><td>{format_amount(amount)}</td></tr>"
+        )
+    spent = sum(totals.values())
+    budget = read_monthly_budget(db, month)
+    budget_lines = "<p>Бюджет не задан.</p>"
+    if budget is not None:
+        balance = budget - spent
+        label = "Остаток" if balance >= 0 else "Перерасход"
+        budget_lines = (f"<p>Бюджет: {format_amount(budget)}</p>"
+                        f"<p>{label}: {format_amount(abs(balance))}</p>")
+    categories = [f"<tr><td>{escape(category)}</td><td>{format_amount(amount)}</td></tr>"
+                  for category, amount in sorted(totals.items(), key=lambda item: (-item[1], item[0]))]
+    title = f"Расходы за {month}"
+    document = f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+body {{ font: 16px system-ui, sans-serif; color: #172033; background: #f5f7fb; margin: 0; }}
+main {{ max-width: 900px; margin: auto; padding: 24px; }}
+section {{ background: white; padding: 20px; margin: 16px 0; border-radius: 12px; overflow-x: auto; }}
+h1, h2 {{ margin-top: 0; }}
+table {{ border-collapse: collapse; width: 100%; }}
+th, td {{ text-align: left; padding: 10px 8px; border-bottom: 1px solid #dfe5ec; }}
+td:last-child, th:last-child {{ text-align: right; white-space: nowrap; }}
+</style>
+</head>
+<body><main>
+<h1>{title}</h1>
+<section><h2>Итоги</h2><p>Всего: <strong>{format_amount(spent)}</strong></p>
+<p>Покупок: {len(purchases)}</p>{budget_lines}</section>
+<section><h2>По категориям</h2>
+<table><thead><tr><th>Категория</th><th>Сумма</th></tr></thead>
+<tbody>{''.join(categories) or '<tr><td colspan="2">Расходов нет.</td></tr>'}</tbody></table></section>
+<section><h2>Покупки</h2>
+<table><thead><tr><th>Дата</th><th>Описание</th><th>Категория</th><th>Сумма</th></tr></thead>
+<tbody>{''.join(purchases) or '<tr><td colspan="4">Покупок нет.</td></tr>'}</tbody></table></section>
+</main></body></html>
+"""
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "report.html"
+        staged.write_text(document, encoding="utf-8")
+        publish_new_file(staged, destination)
+    return len(purchases)
+
+
 def read_csv_purchases(source):
     purchases = []
     with source.open(encoding="utf-8-sig", newline="") as stream:
@@ -365,6 +429,10 @@ def main():
     restore.add_argument("--save-current", type=Path, metavar="ФАЙЛ", help="сохранить текущий журнал перед заменой")
     export = commands.add_parser("export", help="сохранить все покупки в CSV")
     export.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для нового CSV-файла")
+    report = commands.add_parser("report", help="сохранить локальный HTML-отчёт за месяц")
+    report.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для нового HTML-файла")
+    report.add_argument("--month", type=parse_month, metavar="ГГГГ-ММ",
+                        help="месяц отчёта (по умолчанию текущий)")
     importer = commands.add_parser("import", help="загрузить покупки из CSV")
     importer.add_argument("file", type=Path, metavar="ФАЙЛ", help="CSV-файл в формате команды export")
     edit = commands.add_parser("edit", help="исправить покупку по номеру из списка")
@@ -395,6 +463,15 @@ def main():
             importer.exit(1, f"Не удалось прочитать CSV «{args.file}». {exc}\n")
 
     path = args.db if args.db is not None else Path.home() / ".everyday" / "expenses.sqlite3"
+    if args.command == "report":
+        try:
+            if path.resolve() == args.file.resolve():
+                raise ValueError("Укажи для отчёта имя, отличное от имени журнала.")
+            check_new_database_path(path, args.file)
+        except FileExistsError:
+            report.exit(1, f"Файл «{args.file}» уже существует. Выбери другое имя.\n")
+        except (OSError, ValueError) as exc:
+            report.exit(1, f"Не удалось сохранить отчёт «{args.file}»: {exc}\n")
     if args.command == "restore":
         try:
             saved = restore_database(args.file, path, args.save_current)
@@ -446,6 +523,15 @@ def main():
                 except OSError as exc:
                     export.exit(1, f"Не удалось сохранить CSV «{args.file}»: {exc}\n")
                 print(f"Экспортировано покупок: {count}. Файл: {args.file}")
+                return
+            if args.command == "report":
+                try:
+                    count = export_html(db, args.month or date.today().isoformat()[:7], args.file)
+                except FileExistsError:
+                    report.exit(1, f"Файл «{args.file}» уже существует. Выбери другое имя.\n")
+                except OSError as exc:
+                    report.exit(1, f"Не удалось сохранить отчёт «{args.file}»: {exc}\n")
+                print(f"Отчёт сохранён в «{args.file}». Покупок: {count}.")
                 return
             if args.command != "budget" and not has_category_column(db):
                 if not db.in_transaction:

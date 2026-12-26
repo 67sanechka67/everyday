@@ -48,6 +48,60 @@ class CategoryTests(unittest.TestCase):
         self.cli("add", "0,01", "Пакет")
         self.assertIn(f"{today}  0,01 ₽", self.cli("week").stdout)
 
+    def test_html_report_filters_month_and_escapes_text(self):
+        for day, amount, note, category in (
+            ("2026-11-30", "99", "Вне периода 1", "Еда"),
+            ("2026-12-01", "10,01", "<script>alert(1)</script>", "Книги & <учеба>"),
+            ("2026-12-31", "2,02", "Кофе", "Еда"),
+            ("2027-01-01", "99", "Вне периода 2", "Еда"),
+        ):
+            self.cli("add", amount, note, "--category", category, "--date", day)
+        self.cli("budget", "10", "--month", "2026-12")
+        report = self.db.with_name("декабрь.html")
+        self.assertIn("Покупок: 2", self.cli("report", str(report), "--month", "2026-12").stdout)
+        document = report.read_text(encoding="utf-8")
+        self.assertIn("12,03 ₽", document)
+        self.assertIn("Перерасход: 2,03 ₽", document)
+        self.assertIn("Книги &amp; &lt;учеба&gt;", document)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", document)
+        self.assertNotIn("<script>", document)
+        self.assertNotIn("Вне периода", document)
+        self.assertNotIn("https://", document)
+        original = report.read_bytes()
+        failed = self.cli("report", str(report), check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(report.read_bytes(), original)
+
+    def test_html_report_reads_legacy_ledger_without_migrating(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE expenses (id INTEGER PRIMARY KEY, spent_on TEXT NOT NULL, "
+                       "kopecks INTEGER NOT NULL, note TEXT NOT NULL)")
+            db.execute("INSERT INTO expenses VALUES (1, '2026-12-11', 101, 'Старая покупка')")
+        original = self.db.read_bytes()
+        report = self.db.with_name("старый.html")
+        self.cli("report", str(report), "--month", "2026-12")
+        document = report.read_text(encoding="utf-8")
+        self.assertIn("Старая покупка", document)
+        self.assertIn("Без категории", document)
+        self.assertIn("1,01 ₽", document)
+        self.assertIn("Бюджет не задан", document)
+        self.assertEqual(self.db.read_bytes(), original)
+
+    def test_html_report_empty_month_defaults_and_rejects_bad_path(self):
+        report = self.db.with_name("пустой.html")
+        self.cli("report", str(report))
+        document = report.read_text(encoding="utf-8")
+        self.assertIn(date.today().isoformat()[:7], document)
+        self.assertIn("0,00 ₽", document)
+        self.assertIn("Покупок нет", document)
+        self.assertNotEqual(self.cli("report", str(report), "--month", "2026-13", check=False).returncode, 0)
+        original = self.db.read_bytes()
+        self.assertNotEqual(self.cli("report", str(self.db), check=False).returncode, 0)
+        sidecar = self.db.with_name(self.db.name + "-wal")
+        self.assertNotEqual(self.cli("report", str(sidecar), check=False).returncode, 0)
+        self.assertFalse(sidecar.exists())
+        self.assertEqual(self.db.read_bytes(), original)
+
     def test_budget_is_saved_and_updated_per_month(self):
         december = ("--month", "2026-12")
         january = ("--month", "2027-01")
