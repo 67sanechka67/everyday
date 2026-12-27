@@ -102,6 +102,76 @@ class CategoryTests(unittest.TestCase):
         self.assertFalse(sidecar.exists())
         self.assertEqual(self.db.read_bytes(), original)
 
+    def test_overview_matches_html_report_after_recording_purchases(self):
+        month = ("--month", "2026-12")
+        for day, amount, note, category in (
+            ("2026-11-30", "99", "Вне периода 1", "Еда"),
+            ("2026-12-01", "10,01", "Хлеб", "Еда"),
+            ("2026-12-31", "2,02", "Чай", "Еда"),
+            ("2026-12-15", "4", "Билет", "Транспорт"),
+            ("2026-12-15", "1", "Пакет", None),
+            ("2027-01-01", "99", "Вне периода 2", "Еда"),
+        ):
+            args = ["add", amount, note, "--date", day]
+            if category is not None:
+                args.extend(["--category", category])
+            self.cli(*args)
+        self.cli("budget", "20", *month)
+        original = self.db.read_bytes()
+        self.assertEqual(self.cli("overview", *month).stdout.splitlines(), [
+            "Обзор за 2026-12", "Покупок за месяц — 4", "Всего 17,03 ₽", "Бюджет 20,00 ₽",
+            "Остаток 2,97 ₽", "Крупнейшие категории (до 3):", "Еда — 12,03 ₽",
+            "Транспорт — 4,00 ₽", "Без категории — 1,00 ₽",
+        ])
+        report = self.db.with_suffix(".html")
+        self.cli("report", str(report), *month)
+        html = report.read_text(encoding="utf-8")
+        for fragment in ("Покупок: 4", "Всего: <strong>17,03 ₽", "Бюджет: 20,00 ₽",
+                         "Остаток: 2,97 ₽", "Еда</td><td>12,03 ₽",
+                         "Транспорт</td><td>4,00 ₽", "Без категории</td><td>1,00 ₽"):
+            self.assertIn(fragment, html)
+        self.assertNotIn("Вне периода", html)
+        self.assertEqual(self.db.read_bytes(), original)
+
+    def test_overview_top_three_and_stable_order_with_ties(self):
+        for category, amount in (("Я", "3"), ("А", "3"), ("Б", "3"), ("В", "1")):
+            self.cli("add", amount, "Покупка", "--category", category)
+        self.assertEqual(self.cli("overview").stdout.splitlines()[-3:], [
+            "А — 3,00 ₽", "Б — 3,00 ₽", "Я — 3,00 ₽",
+        ])
+        self.assertIn("Всего 10,00 ₽", self.cli("overview").stdout)
+
+    def test_overview_empty_month_unset_and_zero_budget(self):
+        month = date.today().isoformat()[:7]
+        expected = [f"Обзор за {month}", "Покупок за месяц — 0", "Всего 0,00 ₽",
+                    "Бюджет не задан.", "Крупнейшие категории (до 3):", "Расходов нет."]
+        self.assertEqual(self.cli("overview").stdout.splitlines(), expected)
+        self.assertEqual(self.cli("overview", "--month", month).stdout.splitlines(), expected)
+        self.cli("budget", "0")
+        self.assertIn("Остаток 0,00 ₽", self.cli("overview").stdout)
+        self.cli("add", "0,01", "Пакет")
+        output = self.cli("overview").stdout
+        self.assertIn("Бюджет 0,00 ₽", output)
+        self.assertIn("Перерасход 0,01 ₽", output)
+        self.assertIn("Без категории — 0,01 ₽", output)
+
+    def test_overview_reads_legacy_without_migration(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE expenses (id INTEGER PRIMARY KEY, spent_on TEXT NOT NULL, "
+                       "kopecks INTEGER NOT NULL, note TEXT NOT NULL)")
+            db.execute("INSERT INTO expenses VALUES (1, '2026-12-11', 101, 'Старая покупка')")
+        original = self.db.read_bytes()
+        self.assertEqual(self.cli("overview", "--month", "2026-12").stdout.splitlines(), [
+            "Обзор за 2026-12", "Покупок за месяц — 1", "Всего 1,01 ₽",
+            "Бюджет не задан.", "Крупнейшие категории (до 3):", "Без категории — 1,01 ₽",
+        ])
+        self.assertEqual(self.db.read_bytes(), original)
+
+    def test_overview_invalid_month_does_not_create_ledger(self):
+        for month in ("0000-01", "2026-13", "2026-1", "2026-00"):
+            self.assertEqual(self.cli("overview", "--month", month, check=False).returncode, 2)
+        self.assertFalse(self.db.exists())
+
     def test_budget_is_saved_and_updated_per_month(self):
         december = ("--month", "2026-12")
         january = ("--month", "2027-01")

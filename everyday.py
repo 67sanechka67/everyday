@@ -143,6 +143,37 @@ def has_category_column(db):
     return any(row[1] == "category" for row in db.execute("PRAGMA table_info(expenses)"))
 
 
+def monthly_overview(db, month):
+    # Покупки и бюджет читаются из одного снимка, без миграции старого журнала.
+    db.execute("BEGIN")
+    category_column = "category" if has_category_column(db) else "NULL"
+    rows = db.execute(
+        f"SELECT kopecks, {category_column} FROM expenses WHERE spent_on LIKE ?",
+        (month + "-%",),
+    )
+    totals = {}
+    count = 0
+    for amount, category in rows:
+        category = category or UNCATEGORIZED
+        totals[category] = totals.get(category, 0) + amount
+        count += 1
+    spent = sum(totals.values())
+    budget = read_monthly_budget(db, month)
+    lines = [f"Обзор за {month}", f"Покупок за месяц — {count}", f"Всего {format_amount(spent)}"]
+    if budget is None:
+        lines.append("Бюджет не задан.")
+    else:
+        balance = budget - spent
+        label = "Остаток" if balance >= 0 else "Перерасход"
+        lines.extend([f"Бюджет {format_amount(budget)}", f"{label} {format_amount(abs(balance))}"])
+    lines.append("Крупнейшие категории (до 3):")
+    ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))[:3]
+    lines.extend(f"{category} — {format_amount(amount)}" for category, amount in ranked)
+    if not ranked:
+        lines.append("Расходов нет.")
+    return "\n".join(lines)
+
+
 def format_purchase(entry_id, day, kopecks, note, category):
     return f"{entry_id}  {day}  {format_amount(kopecks)}  {note}  [{category or UNCATEGORIZED}]"
 
@@ -422,6 +453,9 @@ def main():
     budget.add_argument("--remaining", action="store_true", help="показать расходы и остаток бюджета за месяц")
     budget.add_argument("--month", type=parse_month, metavar="ГГГГ-ММ",
                         help="месяц бюджета (по умолчанию текущий)")
+    overview = commands.add_parser("overview", help="показать обзор расходов и бюджета за месяц")
+    overview.add_argument("--month", type=parse_month, metavar="ГГГГ-ММ",
+                          help="месяц обзора (по умолчанию текущий)")
     backup = commands.add_parser("backup", help="создать резервную копию журнала SQLite")
     backup.add_argument("file", type=Path, metavar="ФАЙЛ", help="путь для новой копии")
     restore = commands.add_parser("restore", help="восстановить журнал из резервной копии")
@@ -514,6 +548,9 @@ def main():
                 return
             if args.command == "week":
                 print(weekly_summary(db, args.date or date.today()))
+                return
+            if args.command == "overview":
+                print(monthly_overview(db, args.month or date.today().isoformat()[:7]))
                 return
             if args.command == "export":
                 try:
